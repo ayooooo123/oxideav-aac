@@ -16,5 +16,9 @@ categories = ["multimedia::encoding", "multimedia::audio"]
 [dependencies]
 oxideav-core = "0.1"
 
+[[bench]]
+name = "codec"
+harness = false
+
 [patch.crates-io]
-oxideav-core = { git = "https://github.com/ayooooo123/oxideav-core", rev = "80948860b817c416ca405430e890a8f8cda9d6a3" }
+oxideav-core = { git = "https://github.com/ayooooo123/oxideav-core", rev = "de3aa65036ce1392582f9151760471e3150454fb" }

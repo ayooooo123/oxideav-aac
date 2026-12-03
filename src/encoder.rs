@@ -606,6 +606,10 @@ fn pce_layout(positions: &[ChannelPosition]) -> Result<PceLayout> {
 /// element may be non-zero.
 const LFE_MAX_LINES: usize = 12;
 
+/// §4.5.3.1: the minimum decoder input buffer, in bits per channel of
+/// the single-channel and channel-pair elements.
+const DECODER_INPUT_BUFFER_BITS: usize = 6144;
+
 /// A streaming AAC-LC encoder producing one ADTS frame per
 /// 1024-sample input hop.
 ///
@@ -888,6 +892,15 @@ impl StreamEncoder {
     /// PCM samples per channel per frame (1024 / 960).
     pub fn frame_len(&self) -> usize {
         self.family.frame_len()
+    }
+
+    /// Samples (per channel) by which the decoded stream lags the
+    /// input — the priming a player trims for gapless playback: one
+    /// frame, the overlap of the analysis window (AAC LC and ER AAC
+    /// LD; the ELD filterbank's delay is not reported here).
+    #[must_use]
+    pub fn priming_samples(&self) -> usize {
+        self.frame_len()
     }
 
     /// The §1.6.2.1 `AudioSpecificConfig` describing this encoder's
@@ -1384,12 +1397,18 @@ impl StreamEncoder {
             .filter(|f| !f.is_empty())
             .map(|f| f.len() + if f.len() >= 15 { 2 } else { 1 })
             .sum();
+        // §4.5.3.1: a decoder's input buffer holds 6144 bits per
+        // channel of the SCEs and CPEs — LFEs, fill elements and the
+        // headers come out of the same total — so no frame may be
+        // larger, whatever the bitrate asks for (48 kbit/s per channel
+        // at 8 kHz, 288 kbit/s at 48 kHz).
+        let header = if bare { 0 } else { ADTS_HEADER_BYTES_NO_CRC };
+        let full_range = self.lfe_slot.iter().filter(|lfe| !**lfe).count().max(1);
+        let buffer_bytes = (DECODER_INPUT_BUFFER_BITS / 8) * full_range;
         let budget = self
             .config
-            .frame_budget_bytes(
-                geom.frame_len(),
-                if bare { 0 } else { ADTS_HEADER_BYTES_NO_CRC },
-            )
+            .frame_budget_bytes(geom.frame_len(), header)
+            .min(buffer_bytes - header)
             .max(fill_bytes + 16);
         // The frame's loudest full-range coefficient anchors every
         // full-range channel's masking spread (see
@@ -1438,7 +1457,6 @@ impl StreamEncoder {
     /// 54 (a reference encoder reads 42) while the room-tone channels
     /// go from 30 to 26-28 dB (the reference reads 27-29). The LFE,
     /// band-limited and independent, keeps its own anchor.
-    #[allow(clippy::too_many_arguments)]
     /// The least scalefactor offset whose raw data block fits
     /// `budget`, with that block. Bits fall as the offset rises (each
     /// step coarsens every quantizer by ¾ dB), so the fit boundary is
@@ -2712,8 +2730,12 @@ fn band_bits(cb: u8, coeffs: &[i32]) -> Option<u32> {
         return None;
     }
     let mut bits = 0u32;
+    let fast = crate::spectral_fast::book(cb).filter(|b| b.dim == dim);
     for tuple in coeffs.chunks_exact(dim) {
-        bits += crate::spectral_data::tuple_bits(cb, dim, tuple).ok()?;
+        bits += match fast.and_then(|b| b.bits(tuple)) {
+            Some(n) => n,
+            None => crate::spectral_data::tuple_bits(cb, dim, tuple).ok()?,
+        };
     }
     Some(bits)
 }
@@ -2786,13 +2808,35 @@ fn optimize_group_sections(
             let mut row = [None; 11];
             if class[b] == BandClass::Spectral {
                 let (s, e) = ranges[b];
+                // A book whose largest absolute value (Table 4.95) is
+                // below the band's peak cannot carry it: no need to
+                // price the band under it.
+                const LAV: [u32; 11] = [1, 1, 2, 2, 4, 4, 7, 7, 12, 12, u32::MAX];
+                let peak = x_quant[s..e]
+                    .iter()
+                    .map(|v| v.unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
                 for (i, &cb) in books.iter().enumerate() {
-                    row[i] = band_bits(cb, &x_quant[s..e]);
+                    if peak <= LAV[i] {
+                        row[i] = band_bits(cb, &x_quant[s..e]);
+                    }
                 }
             }
             row
         })
         .collect();
+
+    // Running totals per book over the bands, and how many bands so
+    // far the book cannot carry: any run's cost is then a difference.
+    let mut total = vec![[0u64; 11]; n + 1];
+    let mut uncodable = vec![[0u32; 11]; n + 1];
+    for b in 0..n {
+        for i in 0..11 {
+            total[b + 1][i] = total[b][i] + u64::from(cost[b][i].unwrap_or(0));
+            uncodable[b + 1][i] = uncodable[b][i] + u32::from(cost[b][i].is_none());
+        }
+    }
 
     // dp[b] = (bits, cut, book) for the cheapest sectioning of bands
     // 0..b, where `cut` is the start of the final section and `book`
@@ -2818,17 +2862,8 @@ fn optimize_group_sections(
                 BandClass::Spectral => {
                     let mut best: Option<(u8, u64)> = None;
                     for (i, &cb) in books.iter().enumerate() {
-                        let mut sum = 0u64;
-                        let mut ok = true;
-                        for c in cost[a..b].iter() {
-                            match c[i] {
-                                Some(bits) => sum += u64::from(bits),
-                                None => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
+                        let ok = uncodable[b][i] == uncodable[a][i];
+                        let sum = total[b][i] - total[a][i];
                         if ok && best.map(|(_, s)| sum < s).unwrap_or(true) {
                             best = Some((cb, sum));
                         }

@@ -86,3 +86,36 @@ fn a_sine_first_block_is_unaffected() {
     let stream = mid_stream_frames();
     assert_eq!(decode(&stream, false), decode(&stream, true));
 }
+
+/// The registry decoder's `sine_before_first_block` option selects the
+/// same rule (default in this fork: sine before the first block).
+#[test]
+fn registry_option_selects_the_rule() {
+    use oxideav_core::{CodecId, CodecParameters, Frame, Packet, TimeBase};
+    let kbd = first_block_kbd(&mid_stream_frames());
+    let run = |option: Option<&str>| -> Vec<i16> {
+        let mut p = CodecParameters::audio(CodecId::new("aac"));
+        if let Some(v) = option {
+            p.options = p.options.set("sine_before_first_block", v);
+        }
+        let mut dec = oxideav_aac::codec_decoder::make_decoder(&p).unwrap();
+        dec.send_packet(&Packet::new(0, TimeBase::new(1, 44_100), kbd.clone()))
+            .unwrap();
+        let mut out = Vec::new();
+        while let Ok(Frame::Audio(a)) = dec.receive_frame() {
+            out.extend(
+                a.data[0]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| s16(f32::from_le_bytes(*b))),
+            );
+        }
+        out
+    };
+    let flat = |frames: Vec<Vec<i16>>| frames.concat();
+    assert_eq!(run(None), flat(decode(&kbd, true)));
+    assert_eq!(run(Some("false")), flat(decode(&kbd, false)));
+    assert_eq!(run(Some("true")), flat(decode(&kbd, true)));
+    assert_ne!(run(Some("false")), run(None));
+}

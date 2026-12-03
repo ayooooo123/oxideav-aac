@@ -56,6 +56,7 @@ use crate::ics_info::IcsInfo;
 use crate::ms_stereo::MsMaskPresent;
 use crate::pce::Pce;
 use crate::pcm::interleave_f32;
+use crate::pns::{element_pns_seed, frame_pns_seed};
 use crate::raw_data_block::{Element, IdSynEle, Walker};
 use crate::sbr_decoder::SbrDecoder;
 use crate::sbr_extension::SbrExtensionData;
@@ -240,6 +241,11 @@ pub struct StreamDecoder {
     /// restart (an overlap tail, LTP history or SBR state of a
     /// different configuration has no meaning for the new one).
     stream_config: Option<(u8, u8, u8)>,
+    /// Restart every element's PNS generator at each frame from the
+    /// frame's bytes ([`Self::set_pns_frame_seed`]).
+    pns_frame_seed: bool,
+    /// [`Self::speaker_positions`].
+    speakers: Option<Vec<oxideav_core::ChannelPosition>>,
 }
 
 /// Per-element decoder settings a [`StreamDecoder`] installs on every
@@ -293,6 +299,19 @@ impl StreamDecoder {
         StreamDecoder::default()
     }
 
+    /// The speaker behind each channel of the most recently decoded
+    /// frame, in the frame's interleave order: the Table 1.19
+    /// assignment of a default `channelConfiguration`, or the §8.5.2.2
+    /// assignment of the active `program_config_element()`. `None`
+    /// before the first frame, under [`Self::set_declaration_order`],
+    /// and when the configuration assigns no speakers (a PCE whose
+    /// lists have no mapping, or one the frame's elements do not
+    /// match).
+    #[must_use]
+    pub fn speaker_positions(&self) -> Option<&[oxideav_core::ChannelPosition]> {
+        self.speakers.as_deref()
+    }
+
     /// Capture raw-data-block and ER raw-data-block PCM in double
     /// precision, before the conversion to the frame's `f32` samples.
     /// Disabled by default; enabling or disabling clears the previous view.
@@ -335,6 +354,22 @@ impl StreamDecoder {
         self.core_only = enabled;
     }
 
+    /// Restart each channel and coupling element's PNS generator at
+    /// every `raw_data_block()` from a seed drawn from the block's own
+    /// bytes ([`crate::pns::frame_pns_seed`], mixed per element by
+    /// [`crate::pns::element_pns_seed`]); off by default, when one
+    /// generator runs on from frame to frame. A frame's noise bands
+    /// then decode the same wherever decoding began, so a decoder
+    /// started a frame before frame `n` (the transform's overlap) gives
+    /// frame `n` on exactly as one that decoded the stream from its
+    /// start: a stream can be decoded in pieces and joined without a
+    /// change at the joins. The noise energy is untouched (each band is
+    /// normalized to its `noise_nrg` target, §4.6.13.3); only the
+    /// draw changes. Applies from the next block on.
+    pub fn set_pns_frame_seed(&mut self, enabled: bool) {
+        self.pns_frame_seed = enabled;
+    }
+
     /// Install the program configuration of a
     /// `channelConfiguration == 0` stream whose
     /// `program_config_element()` rides *outside* the AAC payload —
@@ -346,6 +381,13 @@ impl StreamDecoder {
     /// config-0 stream is emitted in bitstream element order.
     pub fn set_program_config(&mut self, pce: Pce) {
         self.program_config = Some(pce);
+    }
+
+    /// The `program_config_element()` in force: the one installed by
+    /// [`Self::set_program_config`], or the last one a block carried.
+    #[must_use]
+    pub fn program_config(&self) -> Option<&Pce> {
+        self.program_config.as_ref()
     }
 
     /// Select the §4.6.18.4.3 downsampled SBR output mode: every SBR
@@ -510,6 +552,7 @@ impl StreamDecoder {
         let fs = fs_index;
         let family = self.family;
         let element_options = self.element_options;
+        let frame_seed = self.pns_frame_seed.then(|| frame_pns_seed(payload));
         let mut reader = BitReader::new(payload);
 
         // Per channel-element outputs in element order: the decoded
@@ -692,12 +735,16 @@ impl StreamDecoder {
             *pns_shared.lock().unwrap_or_else(|e| e.into_inner()) = state;
         };
         let mut decoded_cces: Vec<DecodedCce> = Vec::with_capacity(cces.len());
-        for ((_, cce), &pns_start) in cces.iter().zip(&cce_pns_starts) {
+        for ((block, cce), &pns_start) in cces.iter().zip(&cce_pns_starts) {
             set_pns(pns_start);
             let dec = self
                 .cce_decoders
                 .entry(cce.element_instance_tag)
                 .or_insert_with(|| element_options.cce_decoder(family, self.pns_state.clone()));
+            if let Some(seed) = frame_seed {
+                let id = IdSynEle::Cce as u8;
+                dec.reseed_pns(element_pns_seed(seed, *block, id, cce.element_instance_tag));
+            }
             decoded_cces.push(dec.decode(cce, aot, fs)?);
         }
 
@@ -720,9 +767,15 @@ impl StreamDecoder {
                         ics_info: &sce.ics,
                         spectral: &sce.spectral,
                     };
-                    let dec = self.decoders.entry(pe.key).or_insert_with(|| {
-                        element_options.element_decoder(family, self.pns_state.clone())
-                    });
+                    let dec = element_slot(
+                        &mut self.decoders,
+                        pe.key,
+                        element_options,
+                        family,
+                        &self.pns_state,
+                        frame_seed,
+                        pe.block,
+                    );
                     vec![dec.decode_sce_coupled(&ch, aot, fs, &coupling)?]
                 }
                 ParsedChannel::Pair(cpe) => {
@@ -731,9 +784,15 @@ impl StreamDecoder {
                     let right_coupling =
                         coupling_for(&cces, &decoded_cces, pe.block, pe.kind, pe.key.1, 1);
                     let (left, right, joint) = cpe.channel_inputs();
-                    let dec = self.decoders.entry(pe.key).or_insert_with(|| {
-                        element_options.element_decoder(family, self.pns_state.clone())
-                    });
+                    let dec = element_slot(
+                        &mut self.decoders,
+                        pe.key,
+                        element_options,
+                        family,
+                        &self.pns_state,
+                        frame_seed,
+                        pe.block,
+                    );
                     let (l, r) = dec.decode_cpe_coupled(
                         &left,
                         &right,
@@ -842,6 +901,7 @@ impl StreamDecoder {
             // active §8.5.2.2 PCE instead, when one is installed and it
             // maps onto canonical positions; otherwise element order is
             // kept.
+            let mut canonical = !self.declaration_order;
             let channels =
                 if self.declaration_order {
                     match (channel_configuration, self.program_config.as_ref()) {
@@ -860,11 +920,23 @@ impl StreamDecoder {
                         crate::channel_map::pce_reorder_permutation(pce, &element_desc)
                     }) {
                         Some(perm) => crate::channel_map::apply_permutation(&perm, channels),
-                        None => channels,
+                        None => {
+                            canonical = false;
+                            channels
+                        }
                     }
                 } else {
                     crate::channel_map::reorder_channels(channel_configuration, channels)
                 };
+            self.speakers = canonical
+                .then(|| {
+                    crate::channel_map::output_positions(
+                        channel_configuration,
+                        self.program_config.as_ref(),
+                        channels.len(),
+                    )
+                })
+                .flatten();
 
             match frame_channels {
                 None => frame_channels = Some(channels.len()),
@@ -1172,6 +1244,7 @@ impl StreamDecoder {
         let fs = fs_index;
         let family = self.family;
         let element_options = self.element_options;
+        let frame_seed = self.pns_frame_seed.then(|| frame_pns_seed(payload));
         // Table 4.19: the fixed element sequence per channelConfiguration.
         let sequence: &[IdSynEle] = match channel_configuration {
             1 => &[IdSynEle::Sce],
@@ -1214,9 +1287,15 @@ impl StreamDecoder {
                         ics_info: &ics,
                         spectral: &spectral,
                     };
-                    let dec = self.decoders.entry(key).or_insert_with(|| {
-                        element_options.element_decoder(family, self.pns_state.clone())
-                    });
+                    let dec = element_slot(
+                        &mut self.decoders,
+                        key,
+                        element_options,
+                        family,
+                        &self.pns_state,
+                        frame_seed,
+                        0,
+                    );
                     channels.push(dec.decode_sce(&ch, aot, fs)?);
                 }
                 IdSynEle::Cpe => {
@@ -1275,9 +1354,15 @@ impl StreamDecoder {
                             ms_mask_present,
                             ms_used,
                         };
-                        let dec = self.decoders.entry(key).or_insert_with(|| {
-                            element_options.element_decoder(family, self.pns_state.clone())
-                        });
+                        let dec = element_slot(
+                            &mut self.decoders,
+                            key,
+                            element_options,
+                            family,
+                            &self.pns_state,
+                            frame_seed,
+                            0,
+                        );
                         dec.decode_cpe(&left, &right, &joint, aot, fs)?
                     } else {
                         let left_body = IcsBody::parse_er_family(
@@ -1330,9 +1415,15 @@ impl StreamDecoder {
                             ics_info: &right_ics,
                             spectral: &right_spectral,
                         };
-                        let dec = self.decoders.entry(key).or_insert_with(|| {
-                            element_options.element_decoder(family, self.pns_state.clone())
-                        });
+                        let dec = element_slot(
+                            &mut self.decoders,
+                            key,
+                            element_options,
+                            family,
+                            &self.pns_state,
+                            frame_seed,
+                            0,
+                        );
                         dec.decode_cpe(&left, &right, &CpeJointStereo::default(), aot, fs)?
                     };
                     channels.push(dec_out.0);
@@ -1351,6 +1442,11 @@ impl StreamDecoder {
         } else {
             crate::channel_map::reorder_channels(channel_configuration, channels)
         };
+        self.speakers = (!self.declaration_order)
+            .then(|| {
+                crate::channel_map::output_positions(channel_configuration, None, channels.len())
+            })
+            .flatten();
         let pcm = interleave_f32(&channels)?;
         if let Some(output) = &mut self.float_pcm {
             output.clear();
@@ -1602,6 +1698,27 @@ fn coupling_for<'a>(
 /// Map a channel-element `id_syn_ele` to the slot key's first component
 /// (the element decoders are keyed independently per syntactic-element
 /// id so an SCE tag 0 and a CPE tag 0 never collide).
+/// The persistent decoder of channel element `key` (created on first
+/// use), its PNS generator restarted at this element's share of the
+/// frame's seed when [`StreamDecoder::set_pns_frame_seed`] is on.
+fn element_slot<'a>(
+    decoders: &'a mut HashMap<(u8, u8), ElementDecoder>,
+    key: (u8, u8),
+    options: ElementOptions,
+    family: FrameFamily,
+    pns: &crate::element_decode::SharedPnsState,
+    frame_seed: Option<u32>,
+    block: u8,
+) -> &'a mut ElementDecoder {
+    let dec = decoders
+        .entry(key)
+        .or_insert_with(|| options.element_decoder(family, pns.clone()));
+    if let Some(seed) = frame_seed {
+        dec.reseed_pns(element_pns_seed(seed, block, key.0, key.1));
+    }
+    dec
+}
+
 fn kind_id(kind: IdSynEle) -> u8 {
     match kind {
         IdSynEle::Sce => 0,
@@ -1736,6 +1853,8 @@ impl Default for StreamDecoder {
             reject_coupling: false,
             core_only: false,
             stream_config: None,
+            pns_frame_seed: false,
+            speakers: None,
         }
     }
 }

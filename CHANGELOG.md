@@ -6,8 +6,162 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The registry encoders (`make_encoder`, `make_he_aac_encoder`,
+  `make_he_aac_v2_encoder`: AAC LC at 1024 and 960 lines, HE-AAC v1 and
+  v2, every channel layout) accept every `SampleFormat`:
+  `params.sample_format` names the layout of the frames, interleaved
+  (`U8`, `S8`, `S16`, `S24`, `S32`, `F32`, `F64`) or planar with one
+  plane per channel (`U8P`, `S16P`, `S32P`, `F32P`, `F64P`). Float and
+  24- / 32-bit samples reach the analysis filterbank at their own
+  resolution — nothing is rounded to 16 bits on the way (a tone 10 dB
+  below one 16-bit step, digital silence as S16, codes at over 20 dB
+  SNR as `F32`). A NaN sample is coded as silence and values beyond
+  full scale (infinities included) clip to it. Unset still means
+  interleaved `S16`, and the same 16-bit samples produce the same bytes
+  whatever format carries them (#38).
+- Registry encoder options (bare or `aac.`-prefixed): `profile` (`lc`,
+  `he`, `he_v2`), `frame_length` (`1024`, `960`), `transport` (`adts`,
+  `raw` — bare access units configured by `output_params().extradata`,
+  the MP4 / Matroska carriage), `sbr_signalling`
+  (`backward_compatible`, `hierarchical`, `implicit` — the form of the
+  advertised `AudioSpecificConfig` of an HE-AAC stream), `tns`, `pns`,
+  `intensity_stereo`, `bandwidth`. A key in another component's
+  namespace (`mp4.*`, `mkv.*`, `avi.*`, …) is ignored, as the decoder
+  ignores it; an unknown bare / `aac.` key or a malformed value is an
+  error.
+- Registry encoder option `ps_phase` (`off` default, `auto`, `on`) for
+  HE-AAC v2: whether the IPD / OPD phase extension may be sent. The
+  registry leaves it out by default — on the same stream three decoders
+  (this crate's and two black boxes) agree within 1 LSB without it and
+  differ by 21 dB to parity with it (a baseline parametric stereo
+  decoder ignores the extension). `PsEncoderConfig::phase` keeps its
+  `Auto` default for the direct `HeAacEncoder` API.
+- The registry decoder delivers other sample formats on request
+  (`sample_format` option: `s16` default, `s16p`, `s32`, `s32p`, `f32`,
+  `f32p`, `f64`, `f64p`; `AacDecoder::set_output_format`). The float
+  formats carry the synthesis filterbank's output before the 16-bit
+  rounding and without clipping.
+- The registry decoder announces the stream's speaker layout
+  (`output_params().channel_layout`) whenever the Table 1.19
+  configuration or the `program_config_element()` describes a named
+  one, and delivers the channels in that layout's order.
+  `StreamDecoder::speaker_positions`, `channel_map::output_positions`
+  and `channel_map::named_layout` expose the mapping.
+- Registry decoder option `sine_before_first_block`
+  (`AacDecoder::set_sine_before_first_block`): the opt-in first-block
+  window rule of `StreamDecoder` is reachable through the registry.
+- `examples/aac_tool.rs`: a command-line harness (signal generator,
+  decode, encode, aligned PCM compare) for interoperability
+  measurements against other tools.
+- `StreamEncoder::priming_samples` / `HeAacEncoder::priming_samples`:
+  the encoder delay in samples (one frame for AAC LC; 3042 for HE-AAC
+  v1 and 3650 for v2, at the output rate) — what a muxer writes as the
+  gapless priming. `HeAacEncoder::set_tns` / `set_pns` /
+  `set_intensity_stereo` reach the core encoder's tool switches.
+
+### Changed
+
+- Speed, output unchanged (`cargo bench --bench codec` prints stream
+  and PCM hashes; 10 s of a music-like signal, one core, before → after
+  measured back to back, × real time): AAC LC decode 2.3–2.6× (stereo
+  151 → 347, 5.1 47 → 121), HE-AAC decode 1.9× (stereo 94 → 177), HE-AAC
+  v2 decode 1.65× (109 → 179), AAC LC encode 2.2× (stereo 31 → 70, 5.1
+  12 → 26), HE-AAC encode 1.8–2.0× (stereo 44 → 79), HE-AAC v2 encode
+  1.8× (42 → 76). The spectrum Huffman books decode through lookup
+  tables instead of a bit-by-bit search of every row; the SBR QMF
+  modulation sums run as side-by-side accumulators; the encoder's
+  section search takes run costs from running totals and prices a band
+  only under books that can carry it.
+
 ### Fixed
 
+- The registry HE-AAC encoders stopped one frame short: `flush` emitted
+  a single trailing frame, 2048 samples, against an encoder delay of
+  3042 (v1) / 3650 (v2), so up to the last 1602 samples of the input
+  never reached the decoder. `flush` now emits as many trailing frames
+  as it takes for the decoded stream to reach the last input sample.
+- With a named `channel_layout` whose speaker order differs from this
+  crate's canonical interleave (`Surround41`, `Surround70`,
+  `Surround71`), the registry encoder read the frames in the canonical
+  order instead of the layout's: the back-centre and LFE of 4.1, and
+  the side and back pairs of 7.0 / 7.1, were exchanged. It now reads
+  the layout's order. (The decoder used to announce no layout at all,
+  so a 4-channel `C L R Cs` stream was taken for quad downstream.)
+- Packets carry `dts` (equal to `pts`) as well as `pts` and `duration`.
+- A LOAS stream fed to the registry decoder one sync frame per packet
+  failed on every frame without a `StreamMuxConfig()` ("useSameStreamMux
+  == 1 but no previous StreamMuxConfig() has been decoded"): the
+  configuration was forgotten between packets. `LoasDecoder` keeps it
+  across `decode_all` calls (`AudioSyncStream::with_config` /
+  `into_config`).
+- LOAS frames that precede the stream's first `StreamMuxConfig()` (a
+  writer that starts its repetition period with the data frames: the
+  first nine frames of a black-box encoder's stream) are held and
+  decoded under the first configuration that arrives, instead of
+  failing the stream; `useSameStreamMux` declares them to be of the
+  same multiplex.
+- ER AAC ELD access units configured by an `AudioSpecificConfig` (MP4 /
+  LATM carriage through `latm::decode_access_unit`, the registry
+  decoder and `LoasDecoder`) were walked as a tagged
+  `raw_data_block()` and failed on every frame; they take the
+  Table 4.75 `er_raw_data_block_eld()` path now. Black-box ELD streams
+  of two encoders (MP4 and LOAS, 512 lines) decode within 0.02 LSB RMS
+  of a black-box decoder. A stream with low-delay SBR
+  (`ldSbrPresentFlag`) still decodes as its core only.
+- MPEG-4 ADTS with `channel_configuration == 0` whose
+  `program_config_element()` is not in the first frame: the registry
+  decoder emitted the leading frames in bitstream element order and
+  switched to the speaker order when the element arrived — a channel
+  swap a fraction of a second into a 7.1 stream. Those frames are now
+  held and come out in the final order once the element is known
+  ("an MPEG-4 ADTS decoder should not generate any output until it
+  received a program_config_element()", ISO/IEC 14496-3 §1.A.3.2.1).
+- The encoder wrote frames larger than a decoder's input buffer when
+  the bitrate asked for more than 6144 bits per channel and frame
+  (§4.5.3.1: 48 kbit/s per channel at 8 kHz, 288 kbit/s at 48 kHz) — the
+  default 64 kbit/s per channel already did at 8 and 11.025 kHz, and a
+  black-box decoder refused such streams. The frame budget is capped at
+  the buffer size (LFE channels draw on the same total).
+- `HeAacEncoder::new` at a high rate per channel and a 64 kHz or higher
+  output rate (64 kHz mono at 48 kbit/s, 96 kHz mono at 48 kbit/s) chose
+  a crossover that left the SBR range too narrow: the constructor
+  failed, or built an encoder whose streams no decoder — this crate's
+  included — accepted. The bitrate-derived crossover is lowered until
+  the stream decodes.
+- ER channel streams with RVLC scalefactors
+  (`aacScalefactorDataResilienceFlag`) are read and written in
+  error-sensitivity-category order (ISO/IEC 14496-3 §4.5.2.4.1 /
+  §4.5.2.4.2): the `rvlc_cod_sf` / `rvlc_esc_sf` codewords are the
+  category-2 instance behind the stream's category-1 run (pulse data,
+  `tns_data_present`, `gain_control_data_present`, the HCR length
+  fields), and the 9-bit `dpcm_noise_nrg` start value stays with the
+  category-1 fields of `scale_factor_data()`. The block was read in
+  syntax order before. `ErScaleFactorData::parse_category_1`,
+  `ErScaleFactorHead::parse_codewords` and
+  `ErScaleFactorData::write_categories` are the split forms;
+  `IcsBody::parse_er` / `write_er` and the scalable `parse_scale` /
+  `write_scale` use them. No stream from outside this crate was
+  available to confirm the reading.
+
+- A fill element whose `extension_payload()` carries a reserved
+  `extension_type` no longer fails the access unit (a 5.1 AAC-LC track
+  at 48 kHz / 224 kbit/s stopped at its first frame with
+  `extension_type 0xa is reserved (no body layout defined)`). ISO/IEC
+  14496-3:2009 Table 4.57 gives every value a body: reserved values
+  (Table 4.121 — "can be used for a further extension of the syntax in
+  a compatible way") take the `default` branch, `8 * (cnt - 1) + 4`
+  `other_bits` "to be discarded by the decoder" (ISO/IEC 13818-7
+  Table 28 reads the same). They now parse as
+  `ExtensionPayload::Reserved` / `ExtensionType::Reserved(u8)` and
+  `Error::UnsupportedExtensionType` is no longer produced by the
+  parser.
+- `EXT_FILL_DATA` bodies are discarded without comparing them against
+  the `'0000'` / `'10100101'` pattern: those values bind the encoder
+  ("shall be set to"), while for the decoder `fill_byte` is a "byte to
+  be discarded by the decoder" (§4.5.2.9.1; 13818-7 §8.8.2.1). A filler
+  with other values used to fail the frame.
 - ER channel streams (AOTs 17 / 19 / 23) read `tns_data()` at its
   §4.5.2.4.2 error-sensitivity-category position — after the stream's
   category-1 run (`gain_control_data_present` and the HCR length fields
@@ -98,6 +252,15 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `extension_payload`: `ExtensionPayload::{Reserved, AncillaryData,
+  DataElementReserved, SacData}` with parser, writer and
+  `byte_length`; `ExtensionType::{DataElement, SacData, Reserved}` and
+  `ExtensionType::is_reserved`; `DATA_ELEMENT_VERSION_ANC_DATA`.
+  `EXT_DATA_ELEMENT` (Table 4.57 / 4.122: an ancillary data element
+  returns its own length, a reserved `data_element_version` sets
+  `align = 0` and skips `8 * (cnt - 1)` bits) and `EXT_SAC_DATA`
+  (Table 4.61, carried verbatim) parse instead of being refused. Fuzz
+  target `extension_payload_roundtrip`.
 - `StreamEncoder::set_frame_family(FrameFamily::Lc960)`: the 960-line
   AAC-LC encoder core (`frameLengthFlag = 1`; `N = 1920 / 240`, the
   bracketed Table 4.129–4.141 band columns, block switching on the
@@ -226,6 +389,23 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
   v2 stream decodes as its AAC-LC core at the core rate (1024 samples
   per channel per block), as Apple's decoder does for a stream
   described as AAC-LC (#28, ropoctl).
+- `StreamDecoder::set_pns_frame_seed` (off by default): every channel
+  and coupling element restarts its PNS generator at each
+  `raw_data_block()` from a seed drawn from the block's own bytes
+  (`pns::frame_pns_seed`, an FNV-1a hash, mixed per element by
+  `pns::element_pns_seed`), so a frame's noise bands decode the same
+  wherever decoding began. A decoder started one frame before frame `n`
+  then gives frame `n` on exactly as one that ran from the start of the
+  stream, noise bands included, and a stream decoded in pieces (after a
+  seek, or in segments converted one at a time) joins without a change
+  at the joins. Every band still comes out at exactly its `noise_nrg`
+  energy (§4.6.13.3); only the draw changes. `ElementDecoder::reseed_pns`
+  and `CceDecoder::reseed_pns` restart one element's generator.
+- `fuzz/fuzz_targets/stream_decode.rs`: the stream decoder under every
+  combination of its PNS seed, shared pair seed, core-only and
+  declaration-order options over arbitrary ADTS-framed input, decoding
+  each frame through its own header or as a raw block under a fuzzed
+  configuration.
 
 ### Fixed
 
